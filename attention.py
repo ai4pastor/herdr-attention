@@ -12,8 +12,15 @@
   색은 플러그인 설정 폴더의 space-colors.toml 에 "공간 이름" = "색" 으로 적는다.
   새 공간은 안 쓰인 색을 자동으로 받고, 공간 이름을 바꾸면 색도 따라간다.
 
+입력 필요 소리 (선택, 0.3.0 — 플러그인 설정 폴더의 sound.toml 에 request = true 일 때만)
+  칸이 입력 필요(빨강)가 되면 herdr와 같은 소리를 한 번 낸다. herdr 0.9.5는 창 크기가 바뀔 때(다른 화면으로
+  옮기기 등) 입력 대기 칸이 잠깐 끝남으로 흔들렸다가 돌아오면 그때마다 소리를 다시 낸다(칸마다 띵).
+  여기서는 빨강 → 노랑·초록 → 빨강이 FLAP_SECONDS 안에 일어나면 흔들림으로 보고 소리를 내지 않는다.
+  이 소리를 켤 때는 herdr 쪽 입력 필요 소리를 무음 파일로 바꿔 둔다(README 「입력 필요 소리」).
+
 herdr 자체의 done(안 봄)은 몇 초 만에 idle로 바뀌므로, 끝남·들어가 봄은 여기서 따로 기억한다.
-하는 일은 `herdr pane/workspace report-metadata`로 칸·공간마다 표시 글자(토큰)를 쓰는 것뿐이다. 외부 통신 없음.
+하는 일은 `herdr pane/workspace report-metadata`로 칸·공간마다 표시 글자(토큰)를 쓰는 것과,
+켜 두었을 때 afplay로 소리를 내는 것뿐이다. 외부 통신 없음.
 
   attention.py sync    전체 다시 맞추기 (서버 시작, 수동 동작)
   attention.py event   herdr 이벤트 훅 (HERDR_PLUGIN_EVENT_JSON)
@@ -62,6 +69,14 @@ LOCK_FILE = os.path.join(STATE_DIR, "state.lock")
 LOG_FILE = os.path.join(STATE_DIR, "attention.log")
 # 칸 번호(w1:p1)는 herdr 세션마다 겹치므로 세션(소켓 경로)별로 나눠 기억한다
 SESSION = os.environ.get("HERDR_SOCKET_PATH") or "default"
+
+# 입력 필요 소리 (sound.toml 에 request = true 일 때만)
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+SOUND_SETTINGS = os.path.join(CONFIG_DIR, "sound.toml")
+REQUEST_SOUND = os.path.join(PLUGIN_DIR, "sounds", "request.mp3")  # herdr 0.9.5의 소리 그대로 (Apache-2.0)
+# 빨강에서 노랑·초록으로 간 지 이만큼(초) 안에 다시 빨강이 되면 창 크기 변경 흔들림으로 보고 소리를 내지 않는다.
+# (실측: 흔들림은 0.2초 안팎, 창을 연달아 옮겨도 칸마다 3초 안쪽.) 파랑(작업 중)을 거친 빨강은 늘 진짜로 친다.
+FLAP_SECONDS = 5.0
 
 COLORS_HEADER = """# herdr-attention 공간 색 — "공간 이름" = "색"
 # 쓸 수 있는 색: 주황 · 보라 · 파랑 · 분홍 · 남보라 · 황토 · 회색  (색을 빼려면 "없음")
@@ -169,6 +184,40 @@ def category(prev, status, focused):
         # 처음 보는 칸(서버 시작 직후 등): herdr가 done(안 봄)이라고 할 때만 노랑
         return "yellow" if status == "done" else "green"
     return prev  # unknown: 이전 표시를 그대로 둔다
+
+
+def sound_enabled():
+    """sound.toml 에 request = true 가 있을 때만 켠다. 기본은 끔 — herdr 자체 소리와 겹치지 않게."""
+    try:
+        with open(SOUND_SETTINGS, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"\s*request\s*=\s*(true|false)\b", line)
+                if m:
+                    return m.group(1) == "true"
+    except OSError:
+        pass
+    return False
+
+
+def request_sound(pane, prev, since_red):
+    """칸이 입력 필요(빨강)가 됐을 때 소리 한 번. since_red = 이 칸이 마지막으로 빨강을 벗어난 뒤 지난 초."""
+    if not sound_enabled():
+        return
+    if prev in ("yellow", "green") and since_red <= FLAP_SECONDS:
+        log(f"{pane} 입력 필요로 돌아옴({since_red:.1f}초 만) — 흔들림으로 보고 소리 생략")
+        return
+    test_log = os.environ.get("HERDR_ATTENTION_SOUND_LOG")
+    if test_log:  # 시험: 소리 대신 기록만 남긴다
+        with open(test_log, "a", encoding="utf-8") as f:
+            f.write(f"{time.time():.3f} {pane} request (이전 {prev})\n")
+    else:
+        try:  # 기다리지 않는다 — 잠금을 쥔 채 소리 길이(1.5초)만큼 멈추지 않게
+            subprocess.Popen(["afplay", REQUEST_SOUND], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            log(f"소리 재생 실패: {e}")
+            return
+    log(f"{pane} 입력 필요 소리")
 
 
 def apply(pane_id, cat):
@@ -442,16 +491,19 @@ def handle(mode, etype, event):
         data = load()
         sessions = data.setdefault("sessions", {})
         spaces = data.setdefault("space_sessions", {})
-        for store in (sessions, spaces):  # 없어진 세션(시험 세션 등)의 기억은 지운다
+        red_lefts = data.setdefault("red_left", {})  # 칸이 마지막으로 빨강을 벗어난 시각 (흔들림 판정)
+        for store in (sessions, spaces, red_lefts):  # 없어진 세션(시험 세션 등)의 기억은 지운다
             for s in list(store):
                 if s != SESSION and s.startswith("/") and not os.path.exists(s):
                     del store[s]
         mem = sessions.setdefault(SESSION, {})
         smem = spaces.setdefault(SESSION, {})
+        red_left = red_lefts.setdefault(SESSION, {})
 
         if etype == "pane_closed":
             pid = str(find(event, "pane_id"))
             mem.pop(pid, None)
+            red_left.pop(pid, None)
             smem.get("panes", {}).pop(pid, None)
             save(data)
             return
@@ -474,7 +526,9 @@ def handle(mode, etype, event):
             for p in list(mem):  # 닫힌 칸 정리
                 if p not in panes:
                     del mem[p]
+                    red_left.pop(p, None)
 
+        now = time.time()
         for p in targets:
             if p not in panes:
                 continue
@@ -484,6 +538,11 @@ def handle(mode, etype, event):
             if cat != prev or mode == "sync":
                 apply(p, cat)
                 log(f"{p} {status}{' (보는 중)' if focused else ''}: {prev} → {cat}")
+            if cat != prev:
+                if prev == "red":
+                    red_left[p] = now
+                elif cat == "red" and mode == "event":
+                    request_sound(p, prev, now - red_left.get(p, 0.0))
             if cat:
                 mem[p] = cat
             else:

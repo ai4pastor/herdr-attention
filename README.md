@@ -4,6 +4,7 @@ herdr 왼쪽 사이드바에 두 가지를 색으로 표시해 주는 플러그�
 
 - **상태** — 에이전트마다 지금 무엇을 해야 하는지 (줄 맨 앞 기호)
 - **공간 색** — 공간(작업공간)마다 정한 색을 공간 목록과 에이전트 줄의 `● 공간 이름`에 (0.2.0부터)
+- **입력 필요 소리**(선택) — 칸이 빨강이 될 때 한 번 울림. 창을 다른 화면으로 옮길 때 생기는 가짜 입력 필요는 울리지 않음 (0.3.0부터)
 
 | 표시 | 뜻 | 할 일 |
 | --- | --- | --- |
@@ -40,6 +41,33 @@ herdr 왼쪽 사이드바에 두 가지를 색으로 표시해 주는 플러그�
 - **색 바꾸기**: 파일을 고친 뒤 `herdr plugin action invoke sync --plugin herdr-attention`. Claude Code에는 "herdr 공간 색에서 교회를 보라로 바꿔 줘"처럼 말하면 됩니다.
 - **공간별로 묶어 보기**: 사이드바 아래 **agents** 머리말 오른쪽의 `priority` 글자를 누르면 `grouped`(공간별 묶음)로, 다시 누르면 급한 순으로 바뀝니다. herdr가 기억하며, 설정 파일의 `agent_panel_sort`보다 이 선택이 우선합니다.
 
+## 입력 필요 소리 (선택, 0.3.0)
+
+herdr는 에이전트가 입력을 기다리게 되면 「입력 필요」 소리를 냅니다. 그런데 herdr 0.9.5에는 **창 크기가 바뀔 때(다른 화면으로 옮기기, 창 크기 조절) 입력을 기다리는 칸마다 이 소리가 다시 울리는** 결함이 있습니다. 칸 화면이 다시 그려지는 0.2초쯤 사이에 herdr가 그 칸을 「끝남」으로 봤다가 다시 「입력 필요」로 되돌리기 때문입니다. 입력 대기 칸이 3개면 창을 옮길 때마다 띵띵띵 울립니다.
+
+이 기능을 켜면 플러그인이 같은 소리를 대신 내되, **빨강 → 노랑·초록 → 빨강이 5초 안에 일어나면 흔들림으로 보고 울리지 않습니다.** 파랑(작업 중)을 거쳐 빨강이 된 것은 늘 울립니다. 「끝남」 소리는 herdr가 그대로 냅니다. herdr는 끝남 소리를 1초 뒤 상태를 다시 확인하고 내기 때문에 흔들림에 걸리지 않습니다.
+
+켜는 법 — herdr 쪽 입력 필요 소리를 무음으로 바꾸고 플러그인 쪽을 켭니다. 하나만 하면 두 번 울리거나 아예 안 울립니다.
+
+1. 무음 파일을 herdr 설정 폴더로 복사: 이 플러그인 폴더의 `sounds/silent.mp3` → `~/.config/herdr/sounds/silent.mp3`
+2. `~/.config/herdr/config.toml`에 넣기 (이미 `[ui.sound]` 표가 있으면 그 안에 줄만):
+
+   ```toml
+   [ui.sound]
+   request_path = "sounds/silent.mp3"
+   ```
+
+3. `~/.config/herdr/plugins/config/herdr-attention/sound.toml` 파일을 만들고 `request = true` 한 줄을 씁니다.
+4. 적용: `herdr config check` → `herdr server reload-config`
+
+Claude Code에 맡기려면 이렇게 말하면 됩니다.
+
+> herdr-attention의 입력 필요 소리를 켜 줘. 플러그인 폴더의 `sounds/silent.mp3`를 `~/.config/herdr/sounds/`에 복사하고, `~/.config/herdr/config.toml`을 백업한 뒤 `[ui.sound]` 표에 `request_path = "sounds/silent.mp3"`를 넣어 줘. `~/.config/herdr/plugins/config/herdr-attention/sound.toml`에는 `request = true`를 써 줘. 끝나면 `herdr config check`와 `herdr server reload-config`를 실행하고 결과를 알려 줘.
+
+- **끄기**: `sound.toml`을 `request = false`로 바꾸고, `config.toml`의 `request_path` 줄을 지운 뒤 `herdr server reload-config`.
+- **소리 파일**: `sounds/request.mp3`는 herdr 0.9.5의 소리를 그대로 씁니다(Apache License 2.0, 전문은 `sounds/LICENSE-herdr.txt`).
+- **기록**: 울린 것은 `… 입력 필요 소리`, 흔들림으로 뺀 것은 `… 흔들림으로 보고 소리 생략`으로 `attention.log`에 남습니다.
+
 ## 설치
 
 필요한 것: macOS, herdr 0.9 이상, Xcode 명령줄 도구의 `/usr/bin/python3` (Homebrew를 깔았다면 이미 있습니다).
@@ -73,7 +101,7 @@ Claude Code에 맡기려면 이렇게 말하면 됩니다.
 - 사이드바 순서는 herdr가 정합니다. 빨강은 맨 위로 올라오지만 노랑의 위치는 보장되지 않습니다.
 - 상태 판정(작업 중·입력 필요·끝남)은 herdr가 합니다. 정확도를 높이려면 herdr 연동 훅을 설치하세요: `herdr integration install claude` (Claude Code 계정을 여러 개 쓰면 계정마다 `CLAUDE_CONFIG_DIR=<계정 폴더>`를 앞에 붙여 실행).
 - **세션 번호 연결**: 연동 훅은 세션이 *시작될 때만* 보고해서, 훅을 깔기 전에 떠 있던 Claude 세션은 herdr가 세션 번호를 모릅니다(에이전트 상황판 카드에 모델이 `?@?`로 나옴). "다시 맞추기"를 하면 실행 중인 Claude가 남긴 `<계정 폴더>/sessions/<프로세스번호>.json`에서 세션 번호를 찾아 herdr에 알려 줍니다. 대화를 한 번도 안 한 새 세션은 기록이 없어서 첫 대화 뒤에 채워집니다.
-- 하는 일은 `herdr pane report-metadata`·`herdr workspace report-metadata`로 칸·공간마다 표시 글자를 쓰는 것(과 공간 색 파일 관리)뿐입니다. 외부 통신은 없습니다.
+- 하는 일은 `herdr pane report-metadata`·`herdr workspace report-metadata`로 칸·공간마다 표시 글자를 쓰는 것(과 공간 색 파일 관리)뿐입니다. 입력 필요 소리를 켜면 `afplay`로 소리도 냅니다. 외부 통신은 없습니다.
 - **플러그인을 끄거나 지우면 공간 이름이 사이드바에서 사라집니다**(이름 글자를 플러그인이 쓰기 때문). 끌 때는 `config.toml`의 줄 구성도 함께 되돌리세요.
 - herdr는 플러그인 명령을 동시에 32개까지만 돌립니다. 칸을 한꺼번에 많이 만들 때 다른 플러그인이 밀려나지 않도록, 공간 색 요청은 묶어서 한 번에 처리합니다.
 - 표시가 어긋나 보이면: `herdr plugin action invoke sync --plugin herdr-attention`
@@ -85,4 +113,4 @@ Claude Code에 맡기려면 이렇게 말하면 됩니다.
 herdr plugin uninstall herdr-attention
 ```
 
-그다음 `config.toml`에서 위 줄 구성을 빼고 `herdr server reload-config`를 실행합니다.
+그다음 `config.toml`에서 위 줄 구성을 빼고 `herdr server reload-config`를 실행합니다. 입력 필요 소리를 켜 두었다면 `[ui.sound]`의 `request_path` 줄도 지워야 herdr 소리가 돌아옵니다.
