@@ -4,10 +4,8 @@
 상태 (줄 맨 앞 기호)
   빨강 █ 입력 필요  = 질문·승인을 기다리며 멈춤 (herdr blocked)
   노랑 █ 확인 안 함 = 일이 끝났는데 아직 그 칸에 들어가 보지 않음
-  주황 ⏸ 입력 대기  = 일이 끝났고 들어가 봤지만 아직 아무것도 입력하지 않음 (0.4.0 — 보기만 하고 나와도 남는다)
-  초록 ✓ 끝냄       = 다 끝난 칸이라고 직접 표시함 (동작 done, 성현님 맥은 ⌥X — 다시 누르면 입력 대기로)
+  초록 ✓ 확인함     = 일이 끝났고 그 칸에 들어가 봄
   파랑 ◐ 작업 중    = 일하는 중 (herdr working)
-  입력 대기·끝냄은 그 칸에 명령을 입력해 일이 다시 시작되면(파랑) 풀린다.
 
 공간 색 (공간 이름 글자와 ● 점)
   공간마다 색 하나. 공간 목록과 에이전트 줄의 공간 이름에 ● 점과 함께 그 색이 입혀진다.
@@ -17,7 +15,7 @@
 입력 필요 소리 (선택, 0.3.0 — 플러그인 설정 폴더의 sound.toml 에 request = true 일 때만)
   칸이 입력 필요(빨강)가 되면 herdr와 같은 소리를 한 번 낸다. herdr 0.9.5는 창 크기가 바뀔 때(다른 화면으로
   옮기기 등) 입력 대기 칸이 잠깐 끝남으로 흔들렸다가 돌아오면 그때마다 소리를 다시 낸다(칸마다 띵).
-  여기서는 빨강 → 노랑·주황·초록 → 빨강이 FLAP_SECONDS 안에 일어나면 흔들림으로 보고 소리를 내지 않는다.
+  여기서는 빨강 → 노랑·초록 → 빨강이 FLAP_SECONDS 안에 일어나면 흔들림으로 보고 소리를 내지 않는다.
   이 소리를 켤 때는 herdr 쪽 입력 필요 소리를 무음 파일로 바꿔 둔다(README 「입력 필요 소리」).
 
 herdr 자체의 done(안 봄)은 몇 초 만에 idle로 바뀌므로, 끝남·들어가 봄은 여기서 따로 기억한다.
@@ -26,7 +24,6 @@ herdr 자체의 done(안 봄)은 몇 초 만에 idle로 바뀌므로, 끝남·�
 
   attention.py sync    전체 다시 맞추기 (서버 시작, 수동 동작)
   attention.py event   herdr 이벤트 훅 (HERDR_PLUGIN_EVENT_JSON)
-  attention.py done    지금 칸(HERDR_PANE_ID) 끝냄 표시 ↔ 입력 대기 (동작 "done", 단축키로 부른다)
 """
 import fcntl
 import glob
@@ -40,16 +37,13 @@ import zlib
 
 SOURCE = "user:herdr-attention"
 SPACE_SOURCE = "user:herdr-attention-space"
-CATS = ("red", "yellow", "wait", "green", "blue")
+CATS = ("red", "yellow", "green", "blue")
 LABEL = {
     "red": "█ 입력 필요",
     "yellow": "█ 확인 안 함",
-    "wait": "⏸ 입력 대기",
-    "green": "✓ 끝냄",
+    "green": "✓ 확인함",
     "blue": "◐ 작업 중",
 }
-# 기억 형식 판. 2 = 0.4.0 (예전 green "확인함" = 지금 wait "입력 대기", green은 "끝냄" 표시로 바뀜)
-SCHEMA = 2
 # 공간 색: (토큰 이름, 한국어 이름, 다른 이름들). 실제 색 값은 config.toml 줄 구성(sidebar-rows.toml)이 입힌다.
 # 사이드바 한 줄에 토큰은 16개까지라(넘으면 herdr가 설정 전체를 버림) 색은 이 7가지로 고정한다.
 PALETTE = (
@@ -80,7 +74,7 @@ SESSION = os.environ.get("HERDR_SOCKET_PATH") or "default"
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 SOUND_SETTINGS = os.path.join(CONFIG_DIR, "sound.toml")
 REQUEST_SOUND = os.path.join(PLUGIN_DIR, "sounds", "request.mp3")  # herdr 0.9.5의 소리 그대로 (Apache-2.0)
-# 빨강에서 노랑·주황·초록으로 간 지 이만큼(초) 안에 다시 빨강이 되면 창 크기 변경 흔들림으로 보고 소리를 내지 않는다.
+# 빨강에서 노랑·초록으로 간 지 이만큼(초) 안에 다시 빨강이 되면 창 크기 변경 흔들림으로 보고 소리를 내지 않는다.
 # (실측: 흔들림은 0.2초 안팎, 창을 연달아 옮겨도 칸마다 3초 안쪽.) 파랑(작업 중)을 거친 빨강은 늘 진짜로 친다.
 FLAP_SECONDS = 5.0
 
@@ -181,32 +175,15 @@ def category(prev, status, focused):
     if status == "blocked":
         return "red"
     if status in ("idle", "done"):
-        if prev == "green":  # 끝냄 표시는 다시 일하기 전까지 그대로 (들어가 봐도)
+        if focused:
             return "green"
-        if focused:  # 들어가 봄 — 아직 아무것도 입력하지 않았으니 입력 대기 (입력하면 working = 파랑)
-            return "wait"
         if prev in ("blue", "red", "yellow"):
             return "yellow"
-        if prev == "wait":
-            return "wait"
+        if prev == "green":
+            return "green"
         # 처음 보는 칸(서버 시작 직후 등): herdr가 done(안 봄)이라고 할 때만 노랑
-        return "yellow" if status == "done" else "wait"
+        return "yellow" if status == "done" else "green"
     return prev  # unknown: 이전 표시를 그대로 둔다
-
-
-def migrate(data):
-    """0.3.0 이전 기억: green(확인함 = 끝나고 들어가 봄)은 이제 wait(입력 대기)다."""
-    if data.get("schema", 1) >= SCHEMA:
-        return False
-    moved = 0
-    for mem in data.get("sessions", {}).values():
-        for p, cat in list(mem.items()):
-            if cat == "green":
-                mem[p] = "wait"
-                moved += 1
-    data["schema"] = SCHEMA
-    log(f"기억 형식 {SCHEMA}판으로 옮김: 확인함(초록) {moved}칸 → 입력 대기(주황)")
-    return True
 
 
 def sound_enabled():
@@ -226,7 +203,7 @@ def request_sound(pane, prev, since_red):
     """칸이 입력 필요(빨강)가 됐을 때 소리 한 번. since_red = 이 칸이 마지막으로 빨강을 벗어난 뒤 지난 초."""
     if not sound_enabled():
         return
-    if prev in ("yellow", "wait", "green") and since_red <= FLAP_SECONDS:
+    if prev in ("yellow", "green") and since_red <= FLAP_SECONDS:
         log(f"{pane} 입력 필요로 돌아옴({since_red:.1f}초 만) — 흔들림으로 보고 소리 생략")
         return
     test_log = os.environ.get("HERDR_ATTENTION_SOUND_LOG")
@@ -490,24 +467,6 @@ def drain():
             lock.close()
 
 
-def done_toggle(mem, panes):
-    """지금 칸(HERDR_PANE_ID, 없으면 보고 있는 칸)을 끝냄(초록) ↔ 입력 대기(주황).
-    일이 끝난 칸(idle·done)에만 붙는다. 작업 중·입력 필요 칸은 그대로 둔다."""
-    p = os.environ.get("HERDR_PANE_ID") or next((q for q, (_, f) in panes.items() if f), "")
-    if p not in panes:
-        log(f"끝냄 표시: 에이전트 칸이 아님 ({p or '칸 정보 없음'})")
-        return
-    status = panes[p][0]
-    prev = mem.get(p)
-    if status not in ("idle", "done"):
-        log(f"{p} 끝냄 표시 안 함 — {status} (작업 중·입력 필요 칸은 그대로)")
-        return
-    cat = "wait" if prev == "green" else "green"
-    apply(p, cat)
-    mem[p] = cat
-    log(f"{p} 끝냄 표시: {prev} → {cat}")
-
-
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "sync"
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -530,7 +489,6 @@ def handle(mode, etype, event):
     with open(LOCK_FILE, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         data = load()
-        migrated = migrate(data)  # 0.4.0 처음 실행: 확인함 → 입력 대기. 모든 칸의 표시 글자를 다시 쓴다
         sessions = data.setdefault("sessions", {})
         spaces = data.setdefault("space_sessions", {})
         red_lefts = data.setdefault("red_left", {})  # 칸이 마지막으로 빨강을 벗어난 시각 (흔들림 판정)
@@ -557,23 +515,18 @@ def handle(mode, etype, event):
             return
 
         panes = agent_panes(listing)
-        if mode == "done":  # 끝냄 표시 (단축키): 지금 칸을 입력 대기 ↔ 끝냄
-            done_toggle(mem, panes)
-            save(data)
-            return
         if mode == "sync":
             link_sessions(listing)
-        rewrite_all = mode == "sync" or migrated
-        if rewrite_all:
+        if etype == "pane_agent_status_changed":
+            targets = [str(find(event, "pane_id"))]
+        elif mode == "event":  # 포커스가 바뀌는 이벤트: 지금 보고 있는 칸만
+            targets = [p for p, (_, focused) in panes.items() if focused]
+        else:
             targets = list(panes)
             for p in list(mem):  # 닫힌 칸 정리
                 if p not in panes:
                     del mem[p]
                     red_left.pop(p, None)
-        elif etype == "pane_agent_status_changed":
-            targets = [str(find(event, "pane_id"))]
-        else:  # 포커스가 바뀌는 이벤트: 지금 보고 있는 칸만
-            targets = [p for p, (_, focused) in panes.items() if focused]
 
         now = time.time()
         for p in targets:
@@ -582,7 +535,7 @@ def handle(mode, etype, event):
             status, focused = panes[p]
             prev = mem.get(p)
             cat = category(prev, status, focused)
-            if cat != prev or rewrite_all:
+            if cat != prev or mode == "sync":
                 apply(p, cat)
                 log(f"{p} {status}{' (보는 중)' if focused else ''}: {prev} → {cat}")
             if cat != prev:
