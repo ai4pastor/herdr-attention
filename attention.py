@@ -20,6 +20,9 @@
   소리는 macOS 시스템 소리 담당(systemsoundserverd)에 맡긴다(0.5.0). afplay처럼 소리마다 오디오 연결을 열고
   닫지 않으므로, coreaudiod가 끝난 연결을 못 닫는 고장(2026-12 실측: 연결이 수백 개 쌓여 CPU 300%, 소리가
   지직거림)이 와도 연결이 쌓이지 않는다. 소리를 켤 때는 herdr 자체 소리를 끈다(README 「소리」).
+핀 표시 (0.6.0 — 상황판 a4p-agent-grid 2.1.0-a4p.2+와 함께)
+  상황판에서 핀한 세션은 사이드바 둘째 줄 앞에 「📌 이름」(토큰 $pin)이 붙는다. 쓰고 지우는 일은 상황판이 하고,
+  여기서는 herdr를 다시 켰을 때(다시 맞추기) 상황판의 핀 파일을 읽어 지금 있는 칸에 표시만 다시 쓴다.
 
 herdr 자체의 done(안 봄)은 몇 초 만에 idle로 바뀌므로, 끝남·들어가 봄은 여기서 따로 기억한다.
 하는 일은 `herdr pane/workspace report-metadata`로 칸·공간마다 표시 글자(토큰)를 쓰는 것과,
@@ -41,6 +44,7 @@ import zlib
 
 SOURCE = "user:herdr-attention"
 SPACE_SOURCE = "user:herdr-attention-space"
+PIN_SOURCE = "user:a4p-pin"  # 상황판이 핀 표시를 쓰는 출처 — 같은 출처로 써야 상황판이 핀을 풀 때 지워진다
 CATS = ("red", "yellow", "green", "blue")
 LABEL = {
     "red": "█ 입력 필요",
@@ -71,6 +75,12 @@ COLORS_FILE = os.environ.get("HERDR_ATTENTION_SPACE_COLORS") or os.path.join(CON
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 LOCK_FILE = os.path.join(STATE_DIR, "state.lock")
 LOG_FILE = os.path.join(STATE_DIR, "attention.log")
+# 상황판(a4p-agent-grid)의 핀 파일 (0.6.0): 플러그인으로 돌 때는 상태 폴더 옆, 아니면 herdr 기본 자리
+_PLUGIN_STATE = os.environ.get("HERDR_PLUGIN_STATE_DIR")
+PINS_FILE = os.environ.get("A4P_GRID_PINS_FILE") or (
+    os.path.join(os.path.dirname(_PLUGIN_STATE.rstrip("/")), "a4p-agent-grid", "pins.json") if _PLUGIN_STATE
+    else os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                      "herdr", "plugins", "a4p-agent-grid", "pins.json"))
 # 칸 번호(w1:p1)는 herdr 세션마다 겹치므로 세션(소켓 경로)별로 나눠 기억한다
 SESSION = os.environ.get("HERDR_SOCKET_PATH") or "default"
 
@@ -468,6 +478,27 @@ def space_sync(smem, listing, force, renamed=False):
 
 # ---------- 기억 ----------
 
+def pin_sync(listing):
+    """상황판의 핀 파일을 읽어, 지금 있는 칸에 사이드바 「📌 이름」 표시를 다시 쓴다 (0.6.0, 다시 맞추기 때만).
+    herdr를 다시 켜면 표시 글자가 사라지기 때문이다. 핀을 빼거나 파일을 고치는 일은 상황판이 맡는다(여기는 읽기만)."""
+    try:
+        with open(PINS_FILE, encoding="utf-8") as f:
+            pins = json.load(f).get("pins") or []
+    except (OSError, ValueError, AttributeError):
+        return
+    present = {p.get("pane_id") for p in listing}
+    done = 0
+    for pin in pins:
+        pid = str((pin or {}).get("pane_id") or "")
+        if pid in present:
+            name = str(pin.get("name") or "").strip()
+            token = f"📌 {name}" if name else "📌"  # 상황판(pins.rs token())과 같은 모양
+            if herdr("pane", "report-metadata", pid, "--source", PIN_SOURCE, "--token", f"pin={token}") is not None:
+                done += 1
+    if pins:
+        log(f"핀 표시 다시 맞춤: {done}/{len(pins)}")
+
+
 def load():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
@@ -639,6 +670,7 @@ def handle(mode, etype, event):
             smem["ws"], smem["panes"] = {}, {}
             space_sync(smem, listing, force=True)
             smem["req_done"] = req
+            pin_sync(listing)  # 0.6.0: 핀한 칸의 📌 이름 (서버를 다시 켜면 사라지므로)
         elif etype == "pane_agent_status_changed":
             pid = targets[0] if targets else ""
             if pid and pid not in smem.get("panes", {}):  # 색 글자를 놓친 칸: 잠금을 놓은 뒤 채운다
