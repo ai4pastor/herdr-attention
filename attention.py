@@ -12,18 +12,22 @@
   색은 플러그인 설정 폴더의 space-colors.toml 에 "공간 이름" = "색" 으로 적는다.
   새 공간은 안 쓰인 색을 자동으로 받고, 공간 이름을 바꾸면 색도 따라간다.
 
-입력 필요 소리 (선택, 0.3.0 — 플러그인 설정 폴더의 sound.toml 에 request = true 일 때만)
-  칸이 입력 필요(빨강)가 되면 herdr와 같은 소리를 한 번 낸다. herdr 0.9.5는 창 크기가 바뀔 때(다른 화면으로
+소리 (선택 — 플러그인 설정 폴더의 sound.toml 에 request = true · done = true 일 때만)
+  입력 필요(0.3.0): 칸이 빨강이 되면 herdr와 같은 소리를 한 번 낸다. herdr 0.9.5는 창 크기가 바뀔 때(다른 화면으로
   옮기기 등) 입력 대기 칸이 잠깐 끝남으로 흔들렸다가 돌아오면 그때마다 소리를 다시 낸다(칸마다 띵).
   여기서는 빨강 → 노랑·초록 → 빨강이 FLAP_SECONDS 안에 일어나면 흔들림으로 보고 소리를 내지 않는다.
-  이 소리를 켤 때는 herdr 쪽 입력 필요 소리를 무음 파일로 바꿔 둔다(README 「입력 필요 소리」).
+  끝남(0.5.0): 안 보는 칸이 작업 중 → 확인 안 함(노랑)이 되고 DONE_RECHECK 뒤에도 노랑이면 herdr의 끝남 소리를 낸다.
+  소리는 macOS 시스템 소리 담당(systemsoundserverd)에 맡긴다(0.5.0). afplay처럼 소리마다 오디오 연결을 열고
+  닫지 않으므로, coreaudiod가 끝난 연결을 못 닫는 고장(2026-12 실측: 연결이 수백 개 쌓여 CPU 300%, 소리가
+  지직거림)이 와도 연결이 쌓이지 않는다. 소리를 켤 때는 herdr 자체 소리를 끈다(README 「소리」).
 
 herdr 자체의 done(안 봄)은 몇 초 만에 idle로 바뀌므로, 끝남·들어가 봄은 여기서 따로 기억한다.
 하는 일은 `herdr pane/workspace report-metadata`로 칸·공간마다 표시 글자(토큰)를 쓰는 것과,
-켜 두었을 때 afplay로 소리를 내는 것뿐이다. 외부 통신 없음.
+켜 두었을 때 소리를 내는 것뿐이다. 외부 통신 없음.
 
   attention.py sync    전체 다시 맞추기 (서버 시작, 수동 동작)
   attention.py event   herdr 이벤트 훅 (HERDR_PLUGIN_EVENT_JSON)
+  attention.py play <request|done> <칸>   소리 한 번 (이벤트 훅이 띄우는 아이 프로세스)
 """
 import fcntl
 import glob
@@ -70,13 +74,20 @@ LOG_FILE = os.path.join(STATE_DIR, "attention.log")
 # 칸 번호(w1:p1)는 herdr 세션마다 겹치므로 세션(소켓 경로)별로 나눠 기억한다
 SESSION = os.environ.get("HERDR_SOCKET_PATH") or "default"
 
-# 입력 필요 소리 (sound.toml 에 request = true 일 때만)
+# 소리 (sound.toml 에 request = true · done = true 일 때만)
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 SOUND_SETTINGS = os.path.join(CONFIG_DIR, "sound.toml")
-REQUEST_SOUND = os.path.join(PLUGIN_DIR, "sounds", "request.mp3")  # herdr 0.9.5의 소리 그대로 (Apache-2.0)
+# herdr 0.9.5의 소리 그대로(Apache-2.0)를 caf로 바꾼 것 — 시스템 소리 담당은 mp3를 받지 않는다(원본 mp3는 옆에 둔다)
+SOUNDS = {"request": os.path.join(PLUGIN_DIR, "sounds", "request.caf"),
+          "done": os.path.join(PLUGIN_DIR, "sounds", "done.caf")}
+SOUND_LABEL = {"request": "입력 필요 소리", "done": "끝남 소리"}
 # 빨강에서 노랑·초록으로 간 지 이만큼(초) 안에 다시 빨강이 되면 창 크기 변경 흔들림으로 보고 소리를 내지 않는다.
 # (실측: 흔들림은 0.2초 안팎, 창을 연달아 옮겨도 칸마다 3초 안쪽.) 파랑(작업 중)을 거친 빨강은 늘 진짜로 친다.
 FLAP_SECONDS = 5.0
+# 끝남 소리는 노랑이 된 뒤 이만큼(초) 기다렸다가 아직 노랑일 때만 낸다 — herdr처럼 1초 뒤 다시 확인해 잠깐의 끝남은 넘긴다.
+DONE_RECHECK = 1.0
+# 시스템 소리 담당에 맡긴 소리를 이만큼(초) 쥐고 있다가 놓는다 — 소리 길이(1.1~1.5초)보다 넉넉히.
+SOUND_HOLD = 3.0
 
 COLORS_HEADER = """# herdr-attention 공간 색 — "공간 이름" = "색"
 # 쓸 수 있는 색: 주황 · 보라 · 파랑 · 분홍 · 남보라 · 황토 · 회색  (색을 빼려면 "없음")
@@ -186,12 +197,12 @@ def category(prev, status, focused):
     return prev  # unknown: 이전 표시를 그대로 둔다
 
 
-def sound_enabled():
-    """sound.toml 에 request = true 가 있을 때만 켠다. 기본은 끔 — herdr 자체 소리와 겹치지 않게."""
+def sound_on(kind):
+    """sound.toml 에 <kind> = true (kind: request·done) 가 있을 때만 켠다. 기본은 끔 — herdr 자체 소리와 겹치지 않게."""
     try:
         with open(SOUND_SETTINGS, encoding="utf-8") as f:
             for line in f:
-                m = re.match(r"\s*request\s*=\s*(true|false)\b", line)
+                m = re.match(rf"\s*{kind}\s*=\s*(true|false)\b", line)
                 if m:
                     return m.group(1) == "true"
     except OSError:
@@ -201,23 +212,92 @@ def sound_enabled():
 
 def request_sound(pane, prev, since_red):
     """칸이 입력 필요(빨강)가 됐을 때 소리 한 번. since_red = 이 칸이 마지막으로 빨강을 벗어난 뒤 지난 초."""
-    if not sound_enabled():
+    if not sound_on("request"):
         return
     if prev in ("yellow", "green") and since_red <= FLAP_SECONDS:
         log(f"{pane} 입력 필요로 돌아옴({since_red:.1f}초 만) — 흔들림으로 보고 소리 생략")
         return
+    spawn_sound("request", pane)
+
+
+def done_sound(pane):
+    """안 보는 칸이 작업 중 → 확인 안 함(노랑)이 됐을 때. DONE_RECHECK 뒤 다시 보는 일은 아이 프로세스가 한다."""
+    if sound_on("done"):
+        spawn_sound("done", pane)
+
+
+def spawn_sound(kind, pane):
+    """소리는 아이 프로세스(attention.py play)가 낸다 — 잠금을 쥔 채 소리 길이만큼 멈추지 않게."""
+    try:
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "play", kind, pane],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as e:
+        log(f"소리 재생 실패: {e}")
+
+
+def system_sound(path):
+    """macOS 시스템 소리 담당(systemsoundserverd)에 소리를 맡긴다. 재생은 그쪽이 하므로 이 프로세스는 오디오 연결을
+    만들지 않는다(2026-12-11 실측: 재생 중 연결의 주인 = systemsoundserverd). 맡기면 놓기 함수, 못 맡기면 None."""
+    try:
+        import ctypes
+        import ctypes.util
+        cf = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+        at = ctypes.CDLL(ctypes.util.find_library("AudioToolbox"))
+        cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+        cf.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long,
+                                                               ctypes.c_bool]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        at.AudioServicesCreateSystemSoundID.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        at.AudioServicesCreateSystemSoundID.restype = ctypes.c_int32
+        at.AudioServicesPlaySystemSound.argtypes = [ctypes.c_uint32]
+        at.AudioServicesDisposeSystemSoundID.argtypes = [ctypes.c_uint32]
+        raw = os.fsencode(path)
+        url = cf.CFURLCreateFromFileSystemRepresentation(None, raw, len(raw), False)
+        if not url:
+            return None
+        sid = ctypes.c_uint32(0)
+        err = at.AudioServicesCreateSystemSoundID(url, ctypes.byref(sid))
+        cf.CFRelease(url)
+        if err:
+            log(f"시스템 소리 담당에 못 맡김 (오류 {err})")
+            return None
+        at.AudioServicesPlaySystemSound(sid.value)
+        return lambda: at.AudioServicesDisposeSystemSoundID(sid.value)
+    except (OSError, AttributeError, TypeError) as e:
+        log(f"시스템 소리 담당에 못 맡김: {e}")
+        return None
+
+
+def play_main(kind, pane):
+    """attention.py play <request|done> <칸> — 소리 한 번. 끝남은 DONE_RECHECK 뒤에도 노랑일 때만."""
+    if kind not in SOUNDS:
+        return
+    if kind == "done":
+        time.sleep(DONE_RECHECK)
+        cat = load().get("sessions", {}).get(SESSION, {}).get(pane)
+        if cat != "yellow":
+            log(f"{pane} 끝남 소리 생략 — {DONE_RECHECK:g}초 뒤 {cat}")
+            return
+    release = None
     test_log = os.environ.get("HERDR_ATTENTION_SOUND_LOG")
     if test_log:  # 시험: 소리 대신 기록만 남긴다
         with open(test_log, "a", encoding="utf-8") as f:
-            f.write(f"{time.time():.3f} {pane} request (이전 {prev})\n")
+            f.write(f"{time.time():.3f} {pane} {kind}\n")
     else:
-        try:  # 기다리지 않는다 — 잠금을 쥔 채 소리 길이(1.5초)만큼 멈추지 않게
-            subprocess.Popen(["afplay", REQUEST_SOUND], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-        except OSError as e:
-            log(f"소리 재생 실패: {e}")
-            return
-    log(f"{pane} 입력 필요 소리")
+        release = system_sound(SOUNDS[kind])
+        if release is None:  # 예비: 예전처럼 afplay (소리마다 오디오 연결을 열고 닫는다)
+            try:
+                subprocess.run(["afplay", SOUNDS[kind]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log(f"소리 재생 실패: {e}")
+                return
+            log("시스템 소리 담당 대신 afplay로 냄")
+    log(f"{pane} {SOUND_LABEL[kind]}")
+    if release:
+        time.sleep(SOUND_HOLD)
+        release()
 
 
 def apply(pane_id, cat):
@@ -469,6 +549,10 @@ def drain():
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "sync"
+    if mode == "play":  # 소리 한 번 (이벤트 훅이 띄운 아이 프로세스)
+        if len(sys.argv) > 3:
+            play_main(sys.argv[2], sys.argv[3])
+        return
     os.makedirs(STATE_DIR, exist_ok=True)
     event = {}
     if mode == "event":
@@ -543,6 +627,8 @@ def handle(mode, etype, event):
                     red_left[p] = now
                 elif cat == "red" and mode == "event":
                     request_sound(p, prev, now - red_left.get(p, 0.0))
+                if cat == "yellow" and prev == "blue" and mode == "event":
+                    done_sound(p)
             if cat:
                 mem[p] = cat
             else:
